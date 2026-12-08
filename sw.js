@@ -1,5 +1,5 @@
-/* Kiosk service worker: app shell offline, news network-first. Bump VERSION when shipping app changes. */
-const VERSION = "kiosk-v2";
+/* Kiosk service worker: everything network-first, cached copies for offline use. */
+const VERSION = "kiosk-v3";
 const SHELL = [
   "./", "index.html", "css/app.css", "js/app.js", "manifest.webmanifest",
   "fonts/fonts.css", "fonts/inter-normal-latin.woff2", "fonts/inter-normal-latin-ext.woff2",
@@ -36,16 +36,13 @@ self.addEventListener("fetch", (e) => {
     return;
   }
 
-  // App shell: serve from cache, refresh in the background.
+  // App files: newest from the network (so updates show up at once), cached copy when offline.
   if (url.origin === location.origin) {
     e.respondWith(
-      caches.match(req, { ignoreSearch: true }).then((hit) => {
-        const net = fetch(req).then((res) => {
-          if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(req, copy)); }
-          return res;
-        }).catch(() => hit || caches.match("index.html"));
-        return hit || net;
-      })
+      fetch(req).then((res) => {
+        if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(req, copy)); }
+        return res;
+      }).catch(() => caches.match(req, { ignoreSearch: true }).then((hit) => hit || caches.match("index.html")))
     );
   }
   // Article images from publishers: let the browser's own cache handle them.

@@ -194,6 +194,8 @@ def parse_feed(source: dict) -> list[dict]:
         if not title or not link.startswith("http"):
             continue
         ts = parse_date(date) or time.time()
+        if re.search(r"\((x|X|PR|Anzeige|advertorial)\)\s*$|^(Anzeige|Advertorial|Sponsored)\b", title):
+            continue  # paid content: Hungarian sites mark it "(x)"
         if source["lang"] == "en" and not mostly_latin(title):
             continue  # e.g. Medium tag feeds mix in other scripts
         summary = clean_html(summary)

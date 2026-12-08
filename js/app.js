@@ -536,6 +536,7 @@
     document.querySelectorAll(`.story[data-id="${id}"]`).forEach((el) => el.classList.add("read"));
     sheet.innerHTML = readerHTML(a);
     sheet.scrollTop = 0;
+    Music.setLevel(isVideo(a) ? 0 : 0.25);
     if (reader.hidden) {
       reader.hidden = false;
       reader.classList.remove("closing");
@@ -559,6 +560,7 @@
         setRailSaved(reel.active, isSaved(reel.active.dataset.reel));
         playReel();
       }
+      Music.setLevel(reelMusicLevel());
     }, 220);
   }
 
@@ -595,7 +597,7 @@
     const cut = Date.now() - 36 * 3600e3; // a story counts as "seen" in the reel for 36 hours
     reelSeen = Object.fromEntries(Object.entries(reelSeen).filter(([, t]) => t > cut));
   }
-  const reel = { queue: [], shown: 0, active: null, enterAt: 0, observer: null, muted: true };
+  const reel = { queue: [], shown: 0, active: null, enterAt: 0, observer: null, muted: true, blockTimer: null };
 
   /** Nudge topic and publisher weights from what the user does. Stays on this device. */
   function learn(a, w) {
@@ -638,7 +640,9 @@
     return `<section class="reel-item${short ? " is-short" : ""}" data-reel="${a.id}" data-i="${i}" aria-label="${esc(a.title)}">
       <img class="reel-img" src="${esc(a.image)}" alt="" ${i > 1 ? 'loading="lazy"' : ""} decoding="async" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">
       ${short ? `<div class="reel-player" data-video="${esc(a.video)}"></div>
-        <button class="reel-sound" data-reel-act="sound" aria-label="Sound">${reel.muted ? icon.soundOff : icon.soundOn}</button>` : ""}
+        <button class="reel-sound" data-reel-act="sound" aria-label="Sound">${reel.muted ? icon.soundOff : icon.soundOn}</button>
+        <div class="reel-spinner" aria-hidden="true"></div>
+        <button class="reel-play" data-reel-act="play">${icon.play}<span>Tap to play</span></button>` : ""}
       <div class="reel-shade"></div>
       ${i === 0 ? `<div class="reel-hint">${icon.up}<span>Swipe up</span></div>` : ""}
       <div class="reel-info">
@@ -650,7 +654,7 @@
         </div>
         <h2 class="reel-title">${esc(a.title)}</h2>
         ${a.summary && !short ? `<p class="reel-summary">${esc(a.summary)}</p><span class="reel-more">Tap to read ${icon.arrow}</span>` : ""}
-        ${short ? `<span class="reel-more">Tap for sound · double-tap to save</span>` : ""}
+        ${short ? `<span class="reel-more">Tap for video sound · double-tap to save</span>` : ""}
       </div>
       <div class="reel-rail">
         <button data-reel-act="save" class="${on ? "on" : ""}" aria-pressed="${on}" aria-label="Save">${icon.bookmark}<span>${on ? "Saved" : "Save"}</span></button>
@@ -680,7 +684,11 @@
     return `<div class="reel" id="reel" tabindex="-1">
       <header class="reel-head">
         <span class="reel-label">For you</span>
+        <span class="reel-head-tools">
+        <button class="reel-music${Music.enabled ? " on" : ""}${Music.playing ? " playing" : ""}" data-reel-act="music" aria-label="Background music" aria-pressed="${Music.enabled}">
+          <span class="eq"><i></i><i></i><i></i></span><span class="lbl">Music</span></button>
         <button class="reel-lang" data-reel-act="lang" data-order="${order.join(",")}" aria-label="Language">${settings.lang === "all" ? "All languages" : LANG[settings.lang].name}</button>
+        </span>
       </header>
     </div>`;
   }
@@ -726,6 +734,7 @@
     const id = el.dataset.reel;
     if (id) { reelSeen[id] = Date.now(); store(REEL_STORE.seen, reelSeen); }
     if ($("#reader").hidden) playReel(el);
+    Music.setLevel(reelMusicLevel());
     if (+el.dataset.i >= reel.shown - 3) appendReel(8);
   }
 
@@ -742,19 +751,34 @@
 
   function playReel(el = reel.active) {
     const p = el && $(".reel-player", el);
-    if (!p || p.firstChild) return;
+    if (!p || p.firstChild || el.classList.contains("unavailable")) return;
+    el.classList.remove("playing", "blocked", "interactive");
     const v = encodeURIComponent(p.dataset.video);
-    p.innerHTML = `<iframe src="https://www.youtube-nocookie.com/embed/${v}?autoplay=1&mute=1&playsinline=1&loop=1&playlist=${v}&controls=0&rel=0&modestbranding=1&enablejsapi=1"
-      allow="autoplay; encrypted-media" title="Short video"></iframe>`;
-    if (!reel.muted) $("iframe", p).addEventListener("load", () => setTimeout(() => ytCommand(p, "unMute"), 400), { once: true });
+    p.innerHTML = `<iframe src="https://www.youtube-nocookie.com/embed/${v}?autoplay=1&mute=1&playsinline=1&loop=1&playlist=${v}&controls=0&rel=0&modestbranding=1&cc_load_policy=0&iv_load_policy=3&enablejsapi=1&origin=${encodeURIComponent(location.origin)}"
+      allow="autoplay; encrypted-media; picture-in-picture" title="Short video"></iframe>`;
+    const f = $("iframe", p);
+    f.addEventListener("load", () => {
+      // Subscribe to player events, then ask it to play (helps where autoplay alone is ignored).
+      f.contentWindow?.postMessage(JSON.stringify({ event: "listening", id: v, channel: "widget" }), "*");
+      setTimeout(() => { ytCommand(p, "mute"); ytCommand(p, "playVideo"); if (!reel.muted) ytCommand(p, "unMute"); }, 350);
+    }, { once: true });
+    clearTimeout(reel.blockTimer);
+    reel.blockTimer = setTimeout(() => {
+      if (reel.active === el && !el.classList.contains("playing") && p.firstChild) el.classList.add("blocked");
+    }, 4500);
   }
-  const pauseReel = () => { const p = reel.active && $(".reel-player", reel.active); if (p) p.innerHTML = ""; };
+  const pauseReel = () => {
+    const el = reel.active;
+    const p = el && $(".reel-player", el);
+    if (p) { p.innerHTML = ""; el.classList.remove("playing", "blocked", "interactive"); }
+  };
   const ytCommand = (p, func) => $("iframe", p)?.contentWindow?.postMessage(JSON.stringify({ event: "command", func, args: [] }), "*");
 
   function toggleSound(el) {
     reel.muted = !reel.muted;
     const p = $(".reel-player", el);
-    if (p) ytCommand(p, reel.muted ? "mute" : "unMute");
+    if (p) { ytCommand(p, reel.muted ? "mute" : "unMute"); if (!reel.muted) ytCommand(p, "playVideo"); }
+    Music.setLevel(reelMusicLevel());
     document.querySelectorAll(".reel-sound").forEach((b) => { b.innerHTML = reel.muted ? icon.soundOff : icon.soundOn; });
     toast(reel.muted ? "Sound off" : "Sound on");
   }
@@ -767,6 +791,190 @@
     $("span", b).textContent = on ? "Saved" : "Save";
   }
 
+  // ---------- Reel music: a lo-fi loop generated live with Web Audio (no audio files, no licences) ----------
+  const Music = (() => {
+    const KEY = "kiosk-music";
+    let enabled = load(KEY, true);
+    let ctx = null, out = null, verb = null, noiseBuf = null, timer = null;
+    let step = 0, next = 0, playing = false, level = 1;
+    const BPM = 76, S16 = 60 / BPM / 4;
+    // Fmaj7 · Em7 · Dm7 · Cmaj7, one bar each
+    const CHORDS = [[53, 57, 60, 64], [52, 55, 59, 62], [50, 53, 57, 60], [48, 52, 55, 59]];
+    const MELODY = [64, 67, 69, 72, 74, 76, 79];
+    const hz = (m) => 440 * 2 ** ((m - 69) / 12);
+
+    function init() {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      out = ctx.createGain();
+      out.gain.value = 0;
+      const tone = ctx.createBiquadFilter();
+      tone.type = "lowpass"; tone.frequency.value = 4800;
+      const comp = ctx.createDynamicsCompressor();
+      out.connect(tone).connect(comp).connect(ctx.destination);
+
+      noiseBuf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+      const nd = noiseBuf.getChannelData(0);
+      for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+
+      // Small room reverb from a decaying noise impulse.
+      const len = Math.floor(ctx.sampleRate * 2.4);
+      const ir = ctx.createBuffer(2, len, ctx.sampleRate);
+      for (let c = 0; c < 2; c++) {
+        const ch = ir.getChannelData(c);
+        for (let i = 0; i < len; i++) ch[i] = (Math.random() * 2 - 1) * (1 - i / len) ** 3;
+      }
+      verb = ctx.createConvolver();
+      verb.buffer = ir;
+      const wet = ctx.createGain();
+      wet.gain.value = 0.32;
+      verb.connect(wet).connect(out);
+
+      // Vinyl crackle bed.
+      const crackle = ctx.createBufferSource();
+      crackle.buffer = noiseBuf; crackle.loop = true;
+      const hp = ctx.createBiquadFilter();
+      hp.type = "highpass"; hp.frequency.value = 3500;
+      const cg = ctx.createGain();
+      cg.gain.value = 0.01;
+      crackle.connect(hp).connect(cg).connect(out);
+      crackle.start();
+    }
+
+    function voice(freq, t, dur, { type = "triangle", gain = 0.1, attack = 0.02, cutoff = 2000, detune = 0, send = 0.3 } = {}) {
+      const o = ctx.createOscillator();
+      o.type = type; o.frequency.value = freq; o.detune.value = detune;
+      const f = ctx.createBiquadFilter();
+      f.type = "lowpass"; f.frequency.value = cutoff;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0, t);
+      g.gain.linearRampToValueAtTime(gain, t + attack);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(f).connect(g).connect(out);
+      if (send) { const s = ctx.createGain(); s.gain.value = send; g.connect(s).connect(verb); }
+      o.start(t); o.stop(t + dur + 0.05);
+    }
+
+    function hiss(t, dur, { gain = 0.05, type = "highpass", freq = 7000 } = {}) {
+      const n = ctx.createBufferSource();
+      n.buffer = noiseBuf;
+      const f = ctx.createBiquadFilter();
+      f.type = type; f.frequency.value = freq;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(gain, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      n.connect(f).connect(g).connect(out);
+      n.start(t, Math.random()); n.stop(t + dur + 0.02);
+    }
+
+    function kick(t) {
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.frequency.setValueAtTime(115, t);
+      o.frequency.exponentialRampToValueAtTime(42, t + 0.16);
+      g.gain.setValueAtTime(0.5, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.34);
+      o.connect(g).connect(out);
+      o.start(t); o.stop(t + 0.4);
+    }
+
+    function play16th(n, t) {
+      const s = n % 16;
+      const chord = CHORDS[Math.floor(n / 16) % CHORDS.length];
+      if (s === 0) for (const m of chord) {
+        // Warm pad: two detuned saws through a low filter.
+        voice(hz(m), t, S16 * 17, { type: "sawtooth", gain: 0.018, attack: 0.4, cutoff: 850, detune: -7, send: 0.5 });
+        voice(hz(m), t, S16 * 17, { type: "sawtooth", gain: 0.018, attack: 0.4, cutoff: 850, detune: 7, send: 0.5 });
+      }
+      if (s === 0 || s === 10) voice(hz(chord[0] - 12), t, S16 * 5, { type: "sine", gain: 0.2, attack: 0.01, cutoff: 500, send: 0 });
+      if (s === 0 || s === 7 || s === 10) kick(t);
+      if (s === 4 || s === 12) {
+        hiss(t, 0.2, { gain: 0.11, type: "bandpass", freq: 1700 });
+        voice(190, t, 0.12, { type: "triangle", gain: 0.04, cutoff: 1200, send: 0.25 });
+      }
+      if (s % 2 === 0) hiss(t, 0.035, { gain: s % 4 === 2 ? 0.03 : 0.018, freq: 8000 });
+      if ([2, 6, 7, 11, 14].includes(s) && Math.random() < 0.33) {
+        const m = MELODY[Math.floor(Math.random() * MELODY.length)];
+        voice(hz(m), t, 1.1, { type: "sine", gain: 0.05, attack: 0.004, cutoff: 3200, send: 0.6 });
+        voice(hz(m + 12), t, 0.5, { type: "sine", gain: 0.012, attack: 0.004, cutoff: 4000, send: 0.6 });
+      }
+    }
+
+    function tick() {
+      while (next < ctx.currentTime + 0.15) {
+        const swing = step % 2 ? S16 * 0.18 : 0;
+        play16th(step, next + swing);
+        next += S16;
+        step++;
+      }
+    }
+
+    function fade() {
+      if (!ctx) return;
+      out.gain.cancelScheduledValues(ctx.currentTime);
+      out.gain.setTargetAtTime(playing ? 0.6 * level : 0, ctx.currentTime, 0.3);
+    }
+
+    function start() {
+      if (!enabled) return;
+      if (!ctx) init();
+      ctx.resume();
+      if (playing) return;
+      playing = true;
+      step = 0;
+      next = ctx.currentTime + 0.1;
+      clearInterval(timer);
+      timer = setInterval(tick, 30);
+      fade();
+      paint();
+    }
+
+    function stop() {
+      if (!playing) return;
+      playing = false;
+      fade();
+      paint();
+      setTimeout(() => { if (!playing) { clearInterval(timer); ctx.suspend(); } }, 900);
+    }
+
+    function paint() {
+      document.querySelectorAll(".reel-music").forEach((b) => {
+        b.classList.toggle("on", enabled);
+        b.classList.toggle("playing", playing);
+        b.setAttribute("aria-pressed", enabled);
+      });
+    }
+
+    return {
+      start, stop, paint,
+      setLevel(l) { level = l; fade(); },
+      toggle() { enabled = !enabled; store(KEY, enabled); enabled ? start() : stop(); paint(); return enabled; },
+      get enabled() { return enabled; },
+      get playing() { return playing; },
+    };
+  })();
+
+  /** Music is quieter while a short plays with sound, and while the reader is open. */
+  function reelMusicLevel() {
+    if (!$("#reader").hidden) return 0.25;
+    const el = reel.active;
+    return el && el.classList.contains("is-short") && !reel.muted ? 0.1 : 1;
+  }
+
+  // Messages from the YouTube players in the reel: show the video once it really plays.
+  addEventListener("message", (e) => {
+    if (!/^https:\/\/www\.youtube(-nocookie)?\.com$/.test(e.origin)) return;
+    let d;
+    try { d = typeof e.data === "string" ? JSON.parse(e.data) : e.data; } catch { return; }
+    const frame = [...document.querySelectorAll(".reel-player iframe")].find((f) => f.contentWindow === e.source);
+    if (!frame || !d) return;
+    const item = frame.closest(".reel-item");
+    const p = frame.parentNode;
+    if (d.event === "onReady") { ytCommand(p, "playVideo"); if (!reel.muted) ytCommand(p, "unMute"); }
+    const state = d.event === "onStateChange" ? d.info : d.info?.playerState;
+    if (state === 1) { item.classList.add("playing"); item.classList.remove("blocked"); }
+    if (d.event === "onError") { item.classList.add("unavailable"); item.classList.remove("blocked"); p.innerHTML = ""; }
+  });
+
   let tapTimer = null, lastTap = 0;
   async function onReelClick(e) {
     const item = e.target.closest(".reel-item");
@@ -774,6 +982,16 @@
     if (!item && !actEl) return false;
     const a = item && findArticle(item.dataset.reel);
     const act = actEl?.dataset.reelAct;
+    if (act === "music") { toast(Music.toggle() ? "Music on" : "Music off"); return true; }
+    if (Music.enabled && !Music.playing) Music.start(); // first tap after opening the reel by link
+    if (act === "play") {
+      const p = $(".reel-player", item);
+      ytCommand(p, "playVideo");
+      setTimeout(() => { // still blocked: let taps reach YouTube's own play button
+        if (!item.classList.contains("playing")) { item.classList.add("interactive"); item.classList.remove("blocked"); toast("Tap the video to start it"); }
+      }, 1500);
+      return true;
+    }
     if (act === "lang") {
       const order = actEl.dataset.order.split(",");
       settings.lang = order[(order.indexOf(settings.lang) + 1) % order.length];
@@ -825,7 +1043,7 @@
     leaveReelItem();
     view.innerHTML = html;
     document.body.classList.toggle("reel-mode", nav === "reel");
-    if (nav === "reel") mountReel(); else reel.observer?.disconnect();
+    if (nav === "reel") mountReel(); else { reel.observer?.disconnect(); Music.stop(); }
     if (!keepScroll) {
       view.classList.remove("enter"); void view.offsetWidth; view.classList.add("enter");
     }
@@ -860,6 +1078,7 @@
 
   // ---------- Events ----------
   document.addEventListener("click", async (e) => {
+    if (e.target.closest('a[href="#/reel"]')) Music.start(); // must run inside the tap for browsers to allow sound
     if ($("#reader").hidden && e.target.closest("#reel") && await onReelClick(e)) return;
     const story = e.target.closest("a.story");
     if (story && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
@@ -972,6 +1191,11 @@
   addEventListener("scroll", () => topbar.classList.toggle("scrolled", scrollY > 4), { passive: true });
 
   // Refresh when the app comes back to the foreground after a while.
+  let musicWasOn = false;
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") { musicWasOn = Music.playing; Music.stop(); }
+    else if (musicWasOn && $("#reel")) Music.start();
+  });
   document.addEventListener("visibilitychange", async () => {
     if (document.visibilityState !== "visible" || Date.now() - lastFetch < 10 * 60e3) return;
     const isNew = await fetchNews({ quiet: true });
