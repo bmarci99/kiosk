@@ -1,7 +1,10 @@
 /* Kiosk service worker: app shell offline, news network-first. Bump VERSION when shipping app changes. */
-const VERSION = "kiosk-v1";
+const VERSION = "kiosk-v2";
 const SHELL = [
   "./", "index.html", "css/app.css", "js/app.js", "manifest.webmanifest",
+  "fonts/fonts.css", "fonts/inter-normal-latin.woff2", "fonts/inter-normal-latin-ext.woff2",
+  "fonts/newsreader-normal-latin.woff2", "fonts/newsreader-normal-latin-ext.woff2",
+  "fonts/newsreader-italic-latin.woff2", "fonts/newsreader-italic-latin-ext.woff2",
   "icons/icon.svg", "icons/icon-192.png", "icons/icon-512.png", "icons/maskable-512.png", "icons/apple-touch-icon.png",
 ];
 
@@ -29,17 +32,6 @@ self.addEventListener("fetch", (e) => {
         if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put("data/news.json", copy)); }
         return res;
       }).catch(() => caches.match("data/news.json"))
-    );
-    return;
-  }
-
-  // Fonts: cache-first (they never change).
-  if (url.hostname === "fonts.googleapis.com" || url.hostname === "fonts.gstatic.com") {
-    e.respondWith(
-      caches.match(req).then((hit) => hit || fetch(req).then((res) => {
-        if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(req, copy)); }
-        return res;
-      }))
     );
     return;
   }

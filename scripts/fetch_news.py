@@ -201,6 +201,8 @@ def parse_feed(source: dict) -> list[dict]:
             summary = summary[len(title):].strip(" -–—:") if len(summary) > len(title) + 20 else ""
         summary = re.sub(r"\s*(Continue reading on .*|Read more.*|The post .* appeared first on .*)$", "", summary, flags=re.I)
         summary = summary.lstrip(" .,;:-–—|")
+        if summary.lower() in {"none", "null", "undefined"}:
+            summary = ""
         if source.get("require_ai") and not AI_PATTERN.search(f"{title} {summary}"):
             continue  # open tag feeds attract spam; keep only posts that are actually about AI
         topic = classify(source, link, cats)

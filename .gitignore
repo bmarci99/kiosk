@@ -1,2 +1,4 @@
 .DS_Store
 __pycache__/
+# Built by the GitHub Action on every deploy; not kept in the repo
+data/news.json

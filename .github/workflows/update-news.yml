@@ -1,41 +1,44 @@
-name: Update news
+name: Update news and deploy
+
+# Fetches the feeds and publishes the site straight to GitHub Pages.
+# The news file is never committed, so the repo holds only the app's code.
 
 on:
   schedule:
     - cron: "*/30 * * * *"   # every 30 minutes (GitHub may delay scheduled runs a little)
-  workflow_dispatch:          # lets you run it by hand from the Actions tab
+  workflow_dispatch:          # run by hand from the Actions tab
   push:
-    branches: [main]
-    paths: ["scripts/**"]
+    branches: [main]          # redeploy whenever the app changes
 
 permissions:
-  contents: write
+  contents: read
+  pages: write
+  id-token: write
 
 concurrency:
-  group: update-news
+  group: pages
   cancel-in-progress: false
 
 jobs:
-  update:
+  deploy:
     runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Fetch feeds
         run: python3 scripts/fetch_news.py
-      - name: Commit if changed
+      - name: Collect site files
         run: |
-          git config user.name "kiosk-bot"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # Base the commit on the newest main; the freshly built news.json always wins.
-          git fetch origin main
-          git reset --soft origin/main
-          git add data/news.json
-          if git diff --cached --quiet -- data/news.json; then
-            echo "No changes"
-          else
-            git commit -m "Update news $(date -u +'%Y-%m-%d %H:%M UTC')" -- data/news.json
-            git push origin HEAD:main
-          fi
+          mkdir -p _site
+          cp -r index.html robots.txt manifest.webmanifest sw.js css js fonts icons data _site/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4

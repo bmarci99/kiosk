@@ -39,6 +39,10 @@
     close: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
     search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>',
     wifi: '<svg viewBox="0 0 24 24"><path d="M2 8.5a15 15 0 0 1 20 0M5 12a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0M3 3l18 18"/></svg>',
+    up: '<svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>',
+    check: '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+    soundOff: '<svg viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="m16 9.5 5 5M21 9.5l-5 5"/></svg>',
+    soundOn: '<svg viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg>',
     play: '<svg viewBox="0 0 24 24"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l11-6.5a1 1 0 0 0 0-1.72l-11-6.5A1 1 0 0 0 8 5.5Z" fill="currentColor" stroke="none"/></svg>',
     paper: '<svg viewBox="0 0 24 24"><path d="M4 5h13v14H6a2 2 0 0 1-2-2V5Z"/><path d="M17 9h3v8a2 2 0 0 1-2 2"/><path d="M8 9h5M8 13h5"/></svg>',
   };
@@ -241,7 +245,7 @@
         <div class="masthead-date"><span>${date}</span>${data ? `<span class="sep">·</span><span class="live${stale ? " stale" : ""}">Updated ${ago(data.updated).toLowerCase()}</span>` : ""}</div>
         <h1>${greeting()}</h1>
       </div>
-      ${langSeg()}
+      <div class="masthead-tools">${langSeg()}<a class="reel-cta" href="#/reel">${icon.play}<span>Reel</span></a></div>
     </section>`;
   }
 
@@ -469,7 +473,9 @@
 
       <p class="about">Kiosk gathers headlines from ${Object.values(bySourceName).filter((s) => !s.kind).length} publishers and videos from ${Object.values(bySourceName).filter((s) => s.kind).length} YouTube channels every 30 minutes.<br>
         ${data ? `Last update: ${new Date(data.updated * 1000).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })}.<br>` : ""}
-        Stories belong to their publishers. Kiosk shows the summary and links to the full article.</p>
+        Kiosk is a personal, non-commercial reader with no ads and no tracking. Stories belong to their publishers:
+        Kiosk shows the headline and summary from each public feed and links to the full article.<br>
+        Publishers who would like their feed removed can <a href="https://github.com/bmarci99/kiosk/issues" target="_blank" rel="noopener" style="text-decoration:underline">open an issue</a> and it will be taken out.</p>
     </div>`;
   }
 
@@ -499,6 +505,21 @@
         <div class="list">${related.map((b) => rowHTML(b)).join("")}</div></div>` : ""}`;
   }
 
+  /** Save or unsave; returns the new state. */
+  function toggleSave(a) {
+    if (isSaved(a.id)) { saved = saved.filter((x) => x.id !== a.id); toast("Removed from saved"); }
+    else { saved.push({ ...a, savedAt: Date.now() }); learn(a, 3); toast("Saved for later"); }
+    store(STORE.saved, saved);
+    return isSaved(a.id);
+  }
+
+  async function shareArticle(a) {
+    try {
+      if (navigator.share) await navigator.share({ title: a.title, url: a.link });
+      else { await navigator.clipboard.writeText(a.link); toast("Link copied"); }
+    } catch { /* share sheet dismissed */ }
+  }
+
   function findArticle(id) {
     return data?.articles.find((a) => a.id === id) || saved.find((a) => a.id === id);
   }
@@ -508,8 +529,10 @@
     const reader = $("#reader");
     const sheet = $("#readerSheet");
     if (!a) { if (data) { toast("That story is no longer available"); closeReader(); } return; }
+    if (!readMap[id]) learn(a, 2);
     readMap[id] = Date.now();
     store(STORE.read, readMap);
+    pauseReel();
     document.querySelectorAll(`.story[data-id="${id}"]`).forEach((el) => el.classList.add("read"));
     sheet.innerHTML = readerHTML(a);
     sheet.scrollTop = 0;
@@ -532,6 +555,10 @@
       $("#readerSheet").innerHTML = ""; // stops any playing video
       $("#readerSheet").style.transform = "";
       document.body.classList.remove("reader-open");
+      if (reel.active) {
+        setRailSaved(reel.active, isSaved(reel.active.dataset.reel));
+        playReel();
+      }
     }, 220);
   }
 
@@ -560,6 +587,221 @@
     });
   })();
 
+  // ---------- Reel: full-screen swipe feed ----------
+  const REEL_STORE = { prefs: "kiosk-prefs", seen: "kiosk-reel-seen", hint: "kiosk-reel-hint" };
+  let prefs = load(REEL_STORE.prefs, { topic: {}, source: {} });
+  let reelSeen = load(REEL_STORE.seen, {});
+  {
+    const cut = Date.now() - 36 * 3600e3; // a story counts as "seen" in the reel for 36 hours
+    reelSeen = Object.fromEntries(Object.entries(reelSeen).filter(([, t]) => t > cut));
+  }
+  const reel = { queue: [], shown: 0, active: null, enterAt: 0, observer: null, muted: true };
+
+  /** Nudge topic and publisher weights from what the user does. Stays on this device. */
+  function learn(a, w) {
+    if (!a) return;
+    const clamp = (v) => Math.max(-6, Math.min(12, v));
+    const name = src(a).name;
+    prefs.topic[a.topic] = clamp((prefs.topic[a.topic] || 0) + w);
+    prefs.source[name] = clamp((prefs.source[name] || 0) + w);
+    store(REEL_STORE.prefs, prefs);
+  }
+
+  function buildReel() {
+    const now = Date.now() / 1000;
+    const pool = visible({ ignoreRead: true }).filter((a) => !reelSeen[a.id] && a.image);
+    const score = (a) => {
+      const ageH = (now - a.ts) / 3600;
+      const fresh = a.kind === "short" ? 1.5 : Math.max(0, 4 - ageH / 6);
+      const popular = a.views ? Math.min(2, Math.log10(a.views) / 3) : 0;
+      return fresh + popular + (prefs.topic[a.topic] || 0) * 0.35 + (prefs.source[src(a).name] || 0) * 0.25 + Math.random() * 1.2;
+    };
+    const ranked = (list) => list.map((a) => [score(a), a]).sort((x, y) => y[0] - x[0]).map((x) => x[1]);
+    const news = ranked(pool.filter((a) => !isVideo(a) && now - a.ts < 36 * 3600));
+    const shorts = ranked(pool.filter((a) => a.kind === "short"));
+    const out = [];
+    let prev = null;
+    while (news.length || shorts.length) {
+      if (shorts.length && (out.length % 4 === 3 || !news.length)) { out.push(prev = shorts.shift()); continue; }
+      // Next best story that differs from the previous one in both publisher and topic.
+      const i = news.slice(0, 20).findIndex((a) => !prev || (src(a).name !== src(prev).name && a.topic !== prev.topic));
+      out.push(prev = news.splice(Math.max(0, i), 1)[0]);
+    }
+    return out;
+  }
+
+  function reelItemHTML(a, i) {
+    const s = src(a);
+    const t = TOPIC[a.topic] || TOPIC.top;
+    const on = isSaved(a.id);
+    const short = a.kind === "short";
+    return `<section class="reel-item${short ? " is-short" : ""}" data-reel="${a.id}" data-i="${i}" aria-label="${esc(a.title)}">
+      <img class="reel-img" src="${esc(a.image)}" alt="" ${i > 1 ? 'loading="lazy"' : ""} decoding="async" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">
+      ${short ? `<div class="reel-player" data-video="${esc(a.video)}"></div>
+        <button class="reel-sound" data-reel-act="sound" aria-label="Sound">${reel.muted ? icon.soundOff : icon.soundOn}</button>` : ""}
+      <div class="reel-shade"></div>
+      ${i === 0 ? `<div class="reel-hint">${icon.up}<span>Swipe up</span></div>` : ""}
+      <div class="reel-info">
+        <div class="reel-meta">
+          ${a.topic !== "top" ? `<span class="kicker" style="--c:${t.color}">${esc(t.short)}</span>` : ""}
+          <span class="src"><i style="--sc:${esc(s.color)}"></i>${esc(s.name)}</span>
+          <span>${a.views ? fmtViews(a.views) : ago(a.ts)}</span>
+          ${settings.lang === "all" ? `<span class="lang">${LANG[a.lang]?.code || ""}</span>` : ""}
+        </div>
+        <h2 class="reel-title">${esc(a.title)}</h2>
+        ${a.summary && !short ? `<p class="reel-summary">${esc(a.summary)}</p><span class="reel-more">Tap to read ${icon.arrow}</span>` : ""}
+        ${short ? `<span class="reel-more">Tap for sound · double-tap to save</span>` : ""}
+      </div>
+      <div class="reel-rail">
+        <button data-reel-act="save" class="${on ? "on" : ""}" aria-pressed="${on}" aria-label="Save">${icon.bookmark}<span>${on ? "Saved" : "Save"}</span></button>
+        <button data-reel-act="share" aria-label="Share">${icon.share}<span>Share</span></button>
+        <a href="${esc(a.link)}" target="_blank" rel="noopener noreferrer" aria-label="Open original">${icon.out}<span>${short ? "YouTube" : "Open"}</span></a>
+      </div>
+      <div class="reel-burst" aria-hidden="true">${icon.bookmark}</div>
+    </section>`;
+  }
+
+  const caughtUpHTML = () => `<section class="reel-item reel-end">
+    <div class="reel-end-inner">
+      <div class="check">${icon.check}</div>
+      <h2>You're all caught up</h2>
+      <p>You've seen every story from the last day and a half. New ones arrive every 30 minutes.</p>
+      <div class="reel-end-actions">
+        <button class="btn light" data-reel-act="restart">Start over</button>
+        <a class="btn ghost-light" href="#/">Back to Today</a>
+      </div>
+    </div></section>`;
+
+  function reelView() {
+    if (!data) return loadError ? errorView() : `<div class="reel" id="reel"><section class="reel-item reel-end"><div class="reel-end-inner"><div class="sk" style="width:64px;height:64px;border-radius:50%"></div></div></section></div>`;
+    reel.queue = buildReel();
+    reel.shown = 0;
+    const order = ["all", ...LANGS.filter((l) => settings.langs[l.id]).map((l) => l.id)];
+    return `<div class="reel" id="reel" tabindex="-1">
+      <header class="reel-head">
+        <span class="reel-label">For you</span>
+        <button class="reel-lang" data-reel-act="lang" data-order="${order.join(",")}" aria-label="Language">${settings.lang === "all" ? "All languages" : LANG[settings.lang].name}</button>
+      </header>
+    </div>`;
+  }
+
+  function mountReel() {
+    const box = $("#reel");
+    reel.observer?.disconnect();
+    reel.active = null;
+    if (!box || !data) return;
+    reel.observer = new IntersectionObserver((entries) => {
+      const h = box.clientHeight;
+      // Ignore reports before layout (zero height) and items that are only peeking in.
+      for (const e of entries) if (h > 0 && e.isIntersecting && e.intersectionRect.height >= h * 0.6) activateReel(e.target);
+    }, { root: box, threshold: 0.6 });
+    appendReel(8);
+    if (!load(REEL_STORE.hint, false)) {
+      box.classList.add("hint");
+      box.addEventListener("scroll", function done() {
+        if (box.scrollTop < box.clientHeight / 2) return;
+        box.classList.remove("hint"); store(REEL_STORE.hint, true);
+        box.removeEventListener("scroll", done);
+      }, { passive: true });
+    }
+    box.focus({ preventScroll: true });
+  }
+
+  function appendReel(n) {
+    const box = $("#reel");
+    if (!box) return;
+    const items = reel.queue.slice(reel.shown, reel.shown + n);
+    box.insertAdjacentHTML("beforeend", items.map((a, k) => reelItemHTML(a, reel.shown + k)).join(""));
+    reel.shown += items.length;
+    if (reel.shown >= reel.queue.length && !$(".reel-end", box)) box.insertAdjacentHTML("beforeend", caughtUpHTML());
+    box.querySelectorAll(".reel-item:not([data-obs])").forEach((el) => { el.dataset.obs = "1"; reel.observer.observe(el); });
+  }
+
+  function activateReel(el) {
+    if (reel.active === el) return;
+    leaveReelItem();
+    reel.active = el;
+    reel.enterAt = Date.now();
+    el.classList.add("active");
+    const id = el.dataset.reel;
+    if (id) { reelSeen[id] = Date.now(); store(REEL_STORE.seen, reelSeen); }
+    if ($("#reader").hidden) playReel(el);
+    if (+el.dataset.i >= reel.shown - 3) appendReel(8);
+  }
+
+  function leaveReelItem() {
+    const el = reel.active;
+    if (!el) return;
+    el.classList.remove("active");
+    const dwell = Date.now() - reel.enterAt;
+    const a = findArticle(el.dataset.reel);
+    if (a) { if (dwell > 6000) learn(a, 1); else if (dwell < 1200) learn(a, -0.4); }
+    pauseReel();
+    reel.active = null;
+  }
+
+  function playReel(el = reel.active) {
+    const p = el && $(".reel-player", el);
+    if (!p || p.firstChild) return;
+    const v = encodeURIComponent(p.dataset.video);
+    p.innerHTML = `<iframe src="https://www.youtube-nocookie.com/embed/${v}?autoplay=1&mute=1&playsinline=1&loop=1&playlist=${v}&controls=0&rel=0&modestbranding=1&enablejsapi=1"
+      allow="autoplay; encrypted-media" title="Short video"></iframe>`;
+    if (!reel.muted) $("iframe", p).addEventListener("load", () => setTimeout(() => ytCommand(p, "unMute"), 400), { once: true });
+  }
+  const pauseReel = () => { const p = reel.active && $(".reel-player", reel.active); if (p) p.innerHTML = ""; };
+  const ytCommand = (p, func) => $("iframe", p)?.contentWindow?.postMessage(JSON.stringify({ event: "command", func, args: [] }), "*");
+
+  function toggleSound(el) {
+    reel.muted = !reel.muted;
+    const p = $(".reel-player", el);
+    if (p) ytCommand(p, reel.muted ? "mute" : "unMute");
+    document.querySelectorAll(".reel-sound").forEach((b) => { b.innerHTML = reel.muted ? icon.soundOff : icon.soundOn; });
+    toast(reel.muted ? "Sound off" : "Sound on");
+  }
+
+  function setRailSaved(el, on) {
+    const b = $('[data-reel-act="save"]', el);
+    if (!b) return;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-pressed", on);
+    $("span", b).textContent = on ? "Saved" : "Save";
+  }
+
+  let tapTimer = null, lastTap = 0;
+  async function onReelClick(e) {
+    const item = e.target.closest(".reel-item");
+    const actEl = e.target.closest("[data-reel-act]");
+    if (!item && !actEl) return false;
+    const a = item && findArticle(item.dataset.reel);
+    const act = actEl?.dataset.reelAct;
+    if (act === "lang") {
+      const order = actEl.dataset.order.split(",");
+      settings.lang = order[(order.indexOf(settings.lang) + 1) % order.length];
+      saveSettings(); rerender();
+      return true;
+    }
+    if (act === "restart") { reelSeen = {}; store(REEL_STORE.seen, reelSeen); rerender(); return true; }
+    if (act === "sound") { toggleSound(item); return true; }
+    if (act === "save" && a) { setRailSaved(item, toggleSave(a)); return true; }
+    if (act === "share" && a) { await shareArticle(a); return true; }
+    if (!a || e.target.closest("a")) return false;
+
+    const now = Date.now();
+    if (now - lastTap < 300) { // double tap: save with a little burst
+      clearTimeout(tapTimer); lastTap = 0;
+      if (!isSaved(a.id)) setRailSaved(item, toggleSave(a));
+      const burst = $(".reel-burst", item);
+      burst.classList.remove("pop"); void burst.offsetWidth; burst.classList.add("pop");
+      return true;
+    }
+    lastTap = now;
+    tapTimer = setTimeout(() => {
+      if (a.kind === "short") toggleSound(item);
+      else { readerFromApp = true; location.hash = `#/read/${a.id}`; }
+    }, 280);
+    return true;
+  }
+
   // ---------- Router ----------
   function parse(hash) {
     const h = (hash || "#/").replace(/^#/, "") || "/";
@@ -577,9 +819,13 @@
     else if (parts[0] === "search") { html = searchView(params.get("q") || ""); nav = "search"; }
     else if (parts[0] === "saved") { html = savedView(); nav = "saved"; }
     else if (parts[0] === "settings") { html = settingsView(); nav = "settings"; }
+    else if (parts[0] === "reel") { html = reelView(); nav = "reel"; }
     else html = todayView();
 
+    leaveReelItem();
     view.innerHTML = html;
+    document.body.classList.toggle("reel-mode", nav === "reel");
+    if (nav === "reel") mountReel(); else reel.observer?.disconnect();
     if (!keepScroll) {
       view.classList.remove("enter"); void view.offsetWidth; view.classList.add("enter");
     }
@@ -614,6 +860,7 @@
 
   // ---------- Events ----------
   document.addEventListener("click", async (e) => {
+    if ($("#reader").hidden && e.target.closest("#reel") && await onReelClick(e)) return;
     const story = e.target.closest("a.story");
     if (story && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
       e.preventDefault();
@@ -648,21 +895,14 @@
     } else if (act === "save") {
       const a = findArticle(id);
       if (!a) return;
-      if (isSaved(id)) { saved = saved.filter((x) => x.id !== id); toast("Removed from saved"); }
-      else { saved.push({ ...a, savedAt: Date.now() }); toast("Saved for later"); }
-      store(STORE.saved, saved);
+      const on = toggleSave(a);
       const btn = e.target.closest("[data-action='save']");
-      const on = isSaved(id);
       btn.classList.toggle("on", on); btn.setAttribute("aria-pressed", on);
       btn.setAttribute("aria-label", on ? "Remove from saved" : "Save for later");
       if (parse(renderedBase).parts[0] === "saved") rerender();
     } else if (act === "share") {
       const a = findArticle(id);
-      if (!a) return;
-      try {
-        if (navigator.share) await navigator.share({ title: a.title, url: a.link });
-        else { await navigator.clipboard.writeText(a.link); toast("Link copied"); }
-      } catch { /* share sheet dismissed */ }
+      if (a) await shareArticle(a);
     } else if (act === "clear-q") {
       location.replace("#/search");
     } else if (act === "clear-saved") {
@@ -706,6 +946,12 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !$("#reader").hidden) { closeReader(); return; }
+    const box = $("#reel");
+    if (box && $("#reader").hidden && ["ArrowDown", "ArrowUp", "j", "k"].includes(e.key)) {
+      e.preventDefault();
+      box.scrollBy({ top: (e.key === "ArrowDown" || e.key === "j" ? 1 : -1) * box.clientHeight, behavior: "smooth" });
+      return;
+    }
     if (e.key === "/" && !/input|textarea/i.test(document.activeElement.tagName)) {
       e.preventDefault();
       if (!location.hash.startsWith("#/search")) location.hash = "#/search"; else $("#q")?.focus();
@@ -729,7 +975,7 @@
   document.addEventListener("visibilitychange", async () => {
     if (document.visibilityState !== "visible" || Date.now() - lastFetch < 10 * 60e3) return;
     const isNew = await fetchNews({ quiet: true });
-    if (isNew && scrollY < 200 && $("#reader").hidden) rerender();
+    if (isNew && scrollY < 200 && $("#reader").hidden && !$("#reel")) rerender();
     else if (isNew) toast("New stories are in · tap refresh");
   });
 
