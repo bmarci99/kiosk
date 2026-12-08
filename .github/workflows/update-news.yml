@@ -29,11 +29,13 @@ jobs:
         run: |
           git config user.name "kiosk-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Base the commit on the newest main; the freshly built news.json always wins.
+          git fetch origin main
+          git reset --soft origin/main
           git add data/news.json
-          if git diff --cached --quiet; then
+          if git diff --cached --quiet -- data/news.json; then
             echo "No changes"
           else
-            git commit -m "Update news $(date -u +'%Y-%m-%d %H:%M UTC')"
-            git pull --rebase --autostash
-            git push
+            git commit -m "Update news $(date -u +'%Y-%m-%d %H:%M UTC')" -- data/news.json
+            git push origin HEAD:main
           fi
